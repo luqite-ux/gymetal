@@ -22,8 +22,13 @@ type PublishedArticleRow = PublishedArticle & {
   content_i18n: LocalizedArticleText
 }
 
-const articleSelect =
+const CACHE_TTL_MS = 5 * 60 * 1000
+const articleListSelect =
+  "id, slug, title, excerpt, title_i18n, excerpt_i18n, featured_image, created_at, published_at"
+const articleDetailSelect =
   "id, slug, title, excerpt, content, title_i18n, excerpt_i18n, content_i18n, featured_image, created_at, published_at"
+const newsCache = new Map<string, { value: PublishedArticleRow[]; expiresAt: number }>()
+const newsInflight = new Map<string, Promise<PublishedArticleRow[]>>()
 
 function resolveLocalizedText(localized: LocalizedArticleText, legacy: string | null, locale: Locale) {
   // resolveLocalizedText(localized, legacy, locale)
@@ -105,22 +110,35 @@ export const getPublishedNews = cache(async (locale: Locale = "en"): Promise<Pub
   const tenantId = await getTenantIdForHost()
   if (!tenantId) return []
 
-  const supabase = getPublicNewsClient()
-  if (!supabase) return []
-  const { data, error } = await supabase
-    .from("articles")
-    .select(articleSelect)
-    .eq("tenant_id", tenantId)
-    .eq("is_published", true)
-    .order("published_at", { ascending: false, nullsFirst: false })
-    .order("created_at", { ascending: false })
+  const hit = newsCache.get(tenantId)
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.value.map((row) => normalizeArticle(row, locale))
+  }
+  let p = newsInflight.get(tenantId)
+  if (!p) {
+    p = (async () => {
+      const supabase = getPublicNewsClient()
+      if (!supabase) return []
+      const { data, error } = await supabase
+        .from("articles")
+        .select(articleListSelect)
+        .eq("tenant_id", tenantId)
+        .eq("is_published", true)
+        .order("published_at", { ascending: false, nullsFirst: false })
+        .order("created_at", { ascending: false })
 
-  if (error) {
-    console.error("[frontend-news] load articles failed:", error.message)
-    return []
+      if (error) {
+        console.error("[frontend-news] load articles failed:", error.message)
+        return []
+      }
+      const rows = (data ?? []) as PublishedArticleRow[]
+      newsCache.set(tenantId, { value: rows, expiresAt: Date.now() + CACHE_TTL_MS })
+      return rows
+    })().finally(() => newsInflight.delete(tenantId))
+    newsInflight.set(tenantId, p)
   }
 
-  return ((data ?? []) as PublishedArticleRow[]).map((row) => normalizeArticle(row, locale))
+  return (await p).map((row) => normalizeArticle(row, locale))
 })
 
 /** 同站点已发布文章（排除当前篇），用于详情页侧栏 */
@@ -133,7 +151,7 @@ export const getRelatedPublishedNews = cache(
     if (!supabase) return []
     const { data, error } = await supabase
       .from("articles")
-      .select(articleSelect)
+      .select(articleListSelect)
       .eq("tenant_id", tenantId)
       .eq("is_published", true)
       .neq("id", excludeArticleId)
@@ -159,7 +177,7 @@ export const getNewsBySlug = cache(
     if (!supabase) return null
     const { data, error } = await supabase
       .from("articles")
-      .select(articleSelect)
+      .select(articleDetailSelect)
       .eq("tenant_id", tenantId)
       .eq("is_published", true)
       .eq("slug", slug)
